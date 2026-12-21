@@ -10,6 +10,9 @@ from chainsight.state import (
     Finding,
     Goal,
     Mission,
+    Scope,
+    ScopeEntry,
+    ScopeKind,
     TrafficRecord,
     merge_by_id,
 )
@@ -25,9 +28,31 @@ def make_finding(quotes: list[str], refs: list[str]) -> Finding:
     return Finding(id="f1", title="RCE", evidence_quotes=quotes, traffic_refs=refs)
 
 
-def test_mission_requires_a_scope() -> None:
+def test_mission_requires_an_included_entry() -> None:
+    exclusion = ScopeEntry(kind=ScopeKind.DOMAIN, value="exemple.com", included=False)
+
+    for entries in ([], [exclusion]):
+        with pytest.raises(ValidationError):
+            Mission(id="m1", name="Test", scope=Scope(entries=entries))
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        (ScopeKind.DOMAIN, "pas un domaine"),
+        (ScopeKind.DOMAIN, "2130706433"),  # 127.0.0.1 écrit en décimal
+        (ScopeKind.WILDCARD, "exemple.com"),
+        (ScopeKind.WILDCARD, "*.com"),
+        (ScopeKind.CIDR, "10.0.0.5/24"),  # adresse d'hôte, et non de réseau
+        (ScopeKind.URL, "ftp://exemple.com"),
+        (ScopeKind.URL, "https://exemple.com/?id=1"),
+    ],
+)
+def test_scope_entry_rejects_a_value_inconsistent_with_its_kind(
+    kind: ScopeKind, value: str
+) -> None:
     with pytest.raises(ValidationError):
-        Mission(id="m1", name="Test", scope=[])
+        ScopeEntry(kind=kind, value=value)
 
 
 @pytest.mark.parametrize("confidence", [-0.1, 1.1])

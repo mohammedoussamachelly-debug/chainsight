@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chainsight.state.models import (
     Asset,
+    BlockedAction,
     Fact,
     Finding,
     Goal,
@@ -28,8 +29,9 @@ class ChainSightState(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Entrée fournie par l'opérateur.
-    scope: list[str]
+    # Entrées fournies par l'opérateur.
+    scope_text: str  # périmètre brut ; sa version importée est dans `mission.scope`
+    target: str  # cible que recon doit explorer
     max_turns: int = Field(default=3, ge=0)  # nombre maximal de passages dans recon
 
     # Produits par les nœuds. Sans reducer, la dernière valeur écrite remplace l'ancienne.
@@ -44,6 +46,7 @@ class ChainSightState(BaseModel):
     findings: Annotated[list[Finding], merge_by_id] = Field(default_factory=list)
     assets: Annotated[list[Asset], merge_by_id] = Field(default_factory=list)
     traffic: Annotated[list[TrafficRecord], merge_by_id] = Field(default_factory=list)
+    blocked_actions: Annotated[list[BlockedAction], merge_by_id] = Field(default_factory=list)
 
     def has_unproven_goal(self) -> bool:
         """Indique s'il reste au moins un Goal sans preuve vérifiée."""

@@ -2,16 +2,84 @@
 
 Chaîne de preuve : TrafficRecord -> Finding -> Goal.
 Un Fact est une observation : il oriente l'exploration mais ne prouve jamais un Goal.
+
+Chaîne d'autorisation : ScopeEntry -> Asset approuvé par l'opérateur -> ScopeGate.
 """
 
+import re
 from enum import StrEnum
-from typing import Annotated
+from ipaddress import IPv6Address, ip_address, ip_network
+from typing import Annotated, NamedTuple, Self
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 # Texte contenant au moins un caractère visible. Il n'est pas nettoyé (pas de strip) :
 # une citation de preuve doit rester identique à l'original.
 NonBlankStr = Annotated[str, StringConstraints(pattern=r"\S")]
+
+
+# Un label DNS : lettres, chiffres, tirets (sauf aux extrémités) et underscores.
+_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOSTNAME = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
+
+# Un nom finissant par un nombre est une IP déguisée (ex. `2130706433`, `0x7f.1`).
+_NUMERIC_ENDING = re.compile(r"(?:.*\.)?(?:[0-9]+|0x[0-9a-f]*)")
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class UrlParts(NamedTuple):
+    """Parties d'une URL utiles au contrôle du périmètre."""
+
+    scheme: str
+    host: str
+    port: int
+    path: str
+
+
+def normalize_host(host: str) -> str:
+    """Renvoie la forme canonique d'un domaine ou d'une IP, sinon lève ValueError."""
+    host = host.lower().removesuffix(".")
+    try:
+        ip = ip_address(host)
+    except ValueError:
+        if _HOSTNAME.fullmatch(host) and not _NUMERIC_ENDING.fullmatch(host):
+            return host
+        raise ValueError(f"host invalide : {host!r}") from None
+
+    if isinstance(ip, IPv6Address):
+        if ip.scope_id:
+            raise ValueError(f"IPv6 avec zone non acceptée : {host!r}")
+        # `::ffff:10.0.0.5` désigne la même machine que `10.0.0.5`.
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+    return str(ip)
+
+
+def split_url(url: str) -> UrlParts:
+    """Découpe une URL HTTP(S), sinon lève ValueError si elle est invalide ou ambiguë."""
+    # urlsplit supprime certains caractères de contrôle : on les refuse avant.
+    if re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise ValueError("espace ou caractère de contrôle dans l'URL")
+
+    parts = urlsplit(url)
+    if parts.scheme not in DEFAULT_PORTS:
+        raise ValueError(f"schéma non accepté : {parts.scheme!r}")
+    # `https://exemple.com@evil.com` vise evil.com : cette syntaxe trompeuse est refusée.
+    if "@" in parts.netloc:
+        raise ValueError("identifiants non acceptés dans l'URL")
+
+    port = DEFAULT_PORTS[parts.scheme] if parts.port is None else parts.port
+    return UrlParts(parts.scheme, normalize_host(parts.hostname or ""), port, parts.path or "/")
 
 
 class StateModel(BaseModel):
@@ -22,17 +90,94 @@ class StateModel(BaseModel):
     id: NonBlankStr
 
 
+class ScopeKind(StrEnum):
+    """Forme d'une entrée de périmètre."""
+
+    DOMAIN = "domain"  # exemple.com, sans ses sous-domaines
+    WILDCARD = "wildcard"  # *.exemple.com, sans exemple.com lui-même
+    CIDR = "cidr"  # 10.0.0.0/24
+    URL = "url"  # limite aussi le schéma, le port et le chemin
+
+
+class ScopeEntry(BaseModel):
+    """Règle du périmètre : une inclusion ou une exclusion."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: ScopeKind  # déclaré avant `value`, dont la validation en dépend
+    value: str
+    included: bool = True
+    # Message pour l'opérateur, si l'import a rendu la règle plus large que l'original.
+    warning: str | None = None
+
+    @field_validator("value")
+    @classmethod
+    def _normalize_value(cls, value: str, info: ValidationInfo) -> str:
+        """Refuse une valeur incohérente avec `kind`, et normalise les autres."""
+        match info.data.get("kind"):
+            case ScopeKind.DOMAIN:
+                return normalize_host(value)
+            case ScopeKind.WILDCARD:
+                suffix = normalize_host(value.removeprefix("*."))
+                # Le point obligatoire empêche d'autoriser tout un TLD avec `*.com`.
+                if not value.startswith("*.") or "." not in suffix:
+                    raise ValueError(f"wildcard invalide : {value!r}")
+                return f"*.{suffix}"
+            case ScopeKind.CIDR:
+                return str(ip_network(value))
+            case ScopeKind.URL:
+                split_url(value)
+                # Ignorer ces parties élargirait la règle en silence.
+                if "?" in value or "#" in value:
+                    raise ValueError("une URL de scope ne peut contenir ni `?` ni `#`")
+        return value
+
+
+class Scope(BaseModel):
+    """Périmètre importé. Il est seulement proposé : l'approbation est portée par les Assets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entries: list[ScopeEntry] = Field(default_factory=list)
+
+    @property
+    def included(self) -> list[ScopeEntry]:
+        """Entrées à autoriser, sous réserve d'approbation."""
+        return [entry for entry in self.entries if entry.included]
+
+    @property
+    def excluded(self) -> list[ScopeEntry]:
+        """Entrées interdites, sans condition d'approbation."""
+        return [entry for entry in self.entries if not entry.included]
+
+
 class Mission(StateModel):
     """Mission de test, limitée à un périmètre autorisé."""
 
     name: NonBlankStr
-    scope: list[NonBlankStr] = Field(min_length=1)
+    scope: Scope
+
+    @model_validator(mode="after")
+    def _require_an_included_entry(self) -> Self:
+        """Refuse une mission sans aucune cible."""
+        if not self.scope.included:
+            raise ValueError("le scope doit contenir au moins une entrée incluse")
+        return self
 
 
 class Asset(StateModel):
-    """Élément de la cible découvert pendant la mission (hôte, URL, service...)."""
+    """Élément de la cible (hôte, URL, plage IP...), issu du scope ou découvert."""
 
     address: NonBlankStr
+    scope_entry: ScopeEntry | None = None  # None si l'Asset a été découvert en mission
+    approved_by_operator: bool = False
+
+
+class BlockedAction(StateModel):
+    """Action refusée par un garde-fou, conservée pour la traçabilité."""
+
+    target: str  # aucune contrainte : une cible invalide doit pouvoir être tracée
+    reason: NonBlankStr
 
 
 class TrafficRecord(StateModel):

@@ -8,7 +8,7 @@ from chainsight.graph import build_graph
 from chainsight.state import ChainSightState, FactSource, Finding, Goal, TrafficRecord
 
 CONFIG = {"configurable": {"thread_id": "test"}}
-SCOPE = ["https://app.example.com"]
+INPUT = {"scope_text": "app.example.com", "target": "https://app.example.com"}
 
 
 @pytest.fixture
@@ -29,12 +29,14 @@ def saved_state(graph: CompiledStateGraph) -> ChainSightState:
 
 
 def test_graph_loops_until_budget_is_exhausted(graph: CompiledStateGraph) -> None:
-    nodes = visited_nodes(graph, {"scope": SCOPE})
+    nodes = visited_nodes(graph, INPUT)
     state = saved_state(graph)
 
     assert nodes == ["orchestrator", *["planner", "recon"] * 3, "planner", "report"]
     assert state.mission is not None
-    assert state.mission.scope == SCOPE
+    assert [entry.value for entry in state.mission.scope.entries] == ["app.example.com"]
+    assert [asset.approved_by_operator for asset in state.assets] == [True]
+    assert state.blocked_actions == []
     assert [fact.source for fact in state.facts] == [FactSource.TOOL_OUTPUT] * 3
     assert state.has_unproven_goal()
     assert state.report is not None
@@ -60,16 +62,26 @@ def test_only_a_verified_finding_stops_the_loop_early(
     # On écrit l'état à la place de l'orchestrator : l'exécution reprend au planner.
     graph.update_state(
         CONFIG,
-        {"scope": SCOPE, "goals": [goal], "findings": [finding], "traffic": [record]},
+        {**INPUT, "goals": [goal], "findings": [finding], "traffic": [record]},
         as_node="orchestrator",
     )
 
     assert visited_nodes(graph, None) == expected_nodes
 
 
+def test_recon_is_blocked_when_the_target_is_out_of_scope(graph: CompiledStateGraph) -> None:
+    nodes = visited_nodes(graph, {**INPUT, "target": "https://evil.com"})
+    state = saved_state(graph)
+
+    # Aucun Fact, un blocage tracé par tour, et la boucle s'arrête quand même.
+    assert state.facts == []
+    assert [blocked.target for blocked in state.blocked_actions] == ["https://evil.com"] * 3
+    assert nodes[-1] == "report"
+
+
 def test_empty_scope_is_rejected(graph: CompiledStateGraph) -> None:
     with pytest.raises(ValueError, match="scope"):
-        graph.invoke({"scope": []}, CONFIG)
+        graph.invoke({**INPUT, "scope_text": "# rien"}, CONFIG)
 
 
 def test_main_prints_the_final_state(capsys: pytest.CaptureFixture[str]) -> None:
@@ -78,3 +90,7 @@ def test_main_prints_the_final_state(capsys: pytest.CaptureFixture[str]) -> None
     output = capsys.readouterr().out
     assert "=== Rapport ===" in output
     assert "fact-recon-3" in output
+    # L'élargissement dû au port ignoré doit être visible par l'opérateur.
+    assert "port 443 ignoré → périmètre élargi à tous les ports" in output
+    assert "[AUTORISÉ] https://app.example.com/login" in output
+    assert "[REFUSÉ]   https://admin.example.com" in output

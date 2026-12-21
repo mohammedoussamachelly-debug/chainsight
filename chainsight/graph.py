@@ -15,7 +15,17 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from chainsight.state import ChainSightState, Fact, FactSource, Goal, Mission
+from chainsight.guardrails import ScopeGate, ScopeImporter
+from chainsight.state import (
+    Asset,
+    BlockedAction,
+    ChainSightState,
+    Fact,
+    FactSource,
+    Goal,
+    Mission,
+    Scope,
+)
 
 # Mise à jour partielle de l'état, renvoyée par un nœud.
 StateUpdate = dict[str, Any]
@@ -25,10 +35,23 @@ class Orchestrator:
     """Prépare la mission à partir du périmètre fourni."""
 
     def start_mission(self, state: ChainSightState) -> StateUpdate:
-        """Crée la Mission et son unique Goal."""
-        mission = Mission(id="mission-1", name="Mission de démonstration", scope=state.scope)
+        """Importe le scope, puis crée la Mission, les Assets approuvés et l'unique Goal."""
+        scope = ScopeImporter().from_list(state.scope_text)
+        mission = Mission(id="mission-1", name="Mission de démonstration", scope=scope)
         goal = Goal(id="goal-1", description="Prouver une vulnérabilité dans le périmètre")
-        return {"mission": mission, "goals": [goal]}
+        return {"mission": mission, "goals": [goal], "assets": self._approve(scope)}
+
+    def _approve(self, scope: Scope) -> list[Asset]:
+        """SIMULATION : approuve toutes les entrées incluses à la place de l'opérateur."""
+        return [
+            Asset(
+                id=f"asset-scope-{number}",
+                address=entry.value,
+                scope_entry=entry,
+                approved_by_operator=True,
+            )
+            for number, entry in enumerate(scope.included, start=1)
+        ]
 
 
 class Planner:
@@ -51,10 +74,20 @@ class ReconWorker:
     """Explore la cible (stub)."""
 
     def explore(self, state: ChainSightState) -> StateUpdate:
-        """Renvoie un Fact factice, qui ne prouve aucun Goal."""
+        """Renvoie un Fact factice, ou un blocage si la cible est hors périmètre."""
+        # Le contrôle a lieu avant toute action. Sans mission, le scope vide refuse tout.
+        scope = state.mission.scope if state.mission else Scope()
+        if not ScopeGate(scope, state.assets).is_allowed(state.target):
+            blocked = BlockedAction(
+                id=f"blocked-recon-{state.turn}",
+                target=state.target,
+                reason="Cible hors du périmètre approuvé",
+            )
+            return {"blocked_actions": [blocked]}
+
         fact = Fact(
             id=f"fact-recon-{state.turn}",
-            statement=f"Observation factice du tour {state.turn}",
+            statement=f"Observation factice de {state.target} au tour {state.turn}",
             source=FactSource.TOOL_OUTPUT,
             confidence=0.5,
         )
@@ -70,10 +103,11 @@ class Reporter:
         proven_count = sum(goal.is_proven(state.traffic) for goal in state.goals)
         lines = [
             f"Mission  : {mission_name}",
-            f"Scope    : {', '.join(state.scope)}",
+            f"Cible    : {state.target}",
             f"Goals    : {proven_count} prouvé(s) sur {len(state.goals)}",
             f"Facts    : {len(state.facts)}",
             f"Findings : {len(state.findings)}",
+            f"Blocages : {len(state.blocked_actions)}",
         ]
         return {"report": "\n".join(lines)}
 
