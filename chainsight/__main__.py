@@ -2,17 +2,23 @@
 
 from chainsight.evidence import EvidenceStore, RecordingProxy
 from chainsight.graph import build_graph
-from chainsight.guardrails import EgressProxy, ScopeGate
+from chainsight.guardrails import EgressProxy, EngagementGate, ScopeGate
 from chainsight.state import (
+    Action,
+    ActionKind,
     ChainSightState,
+    DataScope,
+    EngagementPolicy,
     HttpRequest,
     HttpResponse,
     Lead,
     Mission,
+    PocLevel,
     PoeLevel,
     VulnClass,
 )
 from chainsight.state.models import split_url
+from chainsight.tooling import HttpToolWrapper, StubTransport
 
 # Domaines réservés à la documentation (RFC 2606). Le squelette ne les contacte jamais.
 DEMO_SCOPE = """
@@ -37,6 +43,7 @@ DEMO_CHECKS = [
 DEMO_DNS = {
     "app.example.com": ["93.184.216.34"],
     "internal.example.com": ["10.0.0.5"],  # host approuvé, mais IP privée
+    "collector.example.com": ["93.184.216.35"],
 }
 
 # Connexions soumises à l'EgressProxy.
@@ -46,6 +53,40 @@ DEMO_CONNECTIONS = [
     ("10.0.0.42", 80),
     ("internal.example.com", 443),
     ("127.0.0.1", 3000),
+]
+
+# Policy « proof_of_impact ». Le second collecteur est déclaré, mais hors du périmètre.
+DEMO_IMPACT_POLICY = EngagementPolicy(
+    poc_level=PocLevel.PROOF_OF_IMPACT,
+    allow_exfiltration=True,
+    collector_hosts=("collector.example.com", "collector.unknown.test"),
+    approved_by_operator=True,  # SIMULATION : l'opérateur n'est pas réellement consulté
+)
+
+# Actions soumises à l'EngagementGate : de simples descriptions, rien n'est exécuté.
+DEMO_EXFILTRATION = Action(
+    kind=ActionKind.EXFILTRATION,
+    target_host="collector.example.com",
+    data_scope=DataScope.TESTER,
+)
+DEMO_ACTIONS = [
+    (EngagementPolicy(), DEMO_EXFILTRATION),
+    (DEMO_IMPACT_POLICY, DEMO_EXFILTRATION),
+    (
+        DEMO_IMPACT_POLICY,
+        Action(kind=ActionKind.DESTRUCTIVE, target_host="app.example.com"),
+    ),
+    (
+        DEMO_IMPACT_POLICY,
+        DEMO_EXFILTRATION.model_copy(update={"target_host": "collector.unknown.test"}),
+    ),
+]
+
+# Requêtes confiées au HttpToolWrapper. Le payload XSS reste un `probe` : il n'altère rien.
+DEMO_REQUESTS = [
+    ("https://app.example.com/search?q=<script>alert(1)</script>", ActionKind.PROBE),
+    ("https://collector.example.com/collect", ActionKind.EXFILTRATION),
+    ("https://unknown.test/search", ActionKind.PROBE),
 ]
 
 
@@ -107,6 +148,38 @@ def print_egress(mission: Mission, state: ChainSightState, lab_allowlist: list[s
             print(f"    /!\\ {decision.warning}")
 
 
+def print_engagement(mission: Mission, state: ChainSightState) -> None:
+    """Affiche les décisions de l'EngagementGate selon la policy de la mission."""
+    print("\n=== Décisions de l'EngagementGate ===")
+    proxy = EgressProxy(ScopeGate(mission.scope, state.assets), demo_resolver, state.dns_pins)
+    for policy, action in DEMO_ACTIONS:
+        # La policy est appliquée à une copie : la mission exécutée reste « safe ».
+        demo_mission = mission.model_copy(update={"policy": policy})
+        decision = EngagementGate().allows(action, demo_mission, proxy)
+        status = "[AUTORISÉ]" if decision.allowed else "[REFUSÉ]  "
+        report = " [à signaler dans le rapport]" if decision.must_report else ""
+        print(f"{status} {policy.poc_level} : {action.kind} → {action.target_host}{report}")
+        print(f"    {decision.reason}")
+
+
+def print_http_tool(mission: Mission, state: ChainSightState) -> None:
+    """Montre une requête envoyée, une bloquée par la policy et une bloquée par l'egress."""
+    print("\n=== HttpToolWrapper (transport factice) ===")
+    proxy = EgressProxy(ScopeGate(mission.scope, state.assets), demo_resolver, state.dns_pins)
+    store = EvidenceStore()
+    transport = StubTransport(HttpResponse(status=200, body="<p>Réponse factice</p>"))
+    tool = HttpToolWrapper(mission, proxy, transport, store)
+    for url, kind in DEMO_REQUESTS:
+        result = tool.run(HttpRequest(method="GET", url=url), kind, DataScope.TESTER)
+        print(f"[{result.status}] {kind} {url}")
+        print(f"    {result.reason}")
+        record = store.get(result.traffic_ref) if result.traffic_ref else None
+        if record:
+            seal = "intact" if store.verify_integrity(record.id) else "altéré"
+            print(f"    échange enregistré, sceau {seal} : {record.sha256[:16]}…")
+    print(f"Requêtes reçues par le transport : {len(transport.sent)} sur {len(DEMO_REQUESTS)}")
+
+
 def print_evidence(state: ChainSightState, store: EvidenceStore) -> None:
     """Affiche les Findings, leur verdict et le sceau des échanges liés."""
     print("\n=== Findings ===")
@@ -158,6 +231,8 @@ def run_without_findings() -> None:
         print_scope(state.mission, state)
         print_egress(state.mission, state, lab_allowlist=[])
         print_egress(state.mission, state, lab_allowlist=["127.0.0.1"])
+        print_engagement(state.mission, state)
+        print_http_tool(state.mission, state)
     print_report(state)
 
 

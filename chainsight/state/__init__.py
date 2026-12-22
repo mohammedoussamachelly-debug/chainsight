@@ -2,10 +2,14 @@
 
 from chainsight.state.graph_state import ChainSightState, merge_by_id
 from chainsight.state.models import (
+    Action,
+    ActionKind,
     Asset,
     AxisResult,
     BlockedAction,
     Capability,
+    DataScope,
+    EngagementPolicy,
     EvidenceMode,
     Fact,
     FactSource,
@@ -16,6 +20,7 @@ from chainsight.state.models import (
     Intent,
     Lead,
     Mission,
+    PocLevel,
     PoeLevel,
     ReflectionContext,
     Scope,
@@ -28,12 +33,16 @@ from chainsight.state.models import (
 from chainsight.state.taxonomy import DETECTOR_FAMILIES, VULN_CLASS_BY_SLUG
 
 __all__ = [
+    "Action",
+    "ActionKind",
     "Asset",
     "AxisResult",
     "BlockedAction",
     "Capability",
     "ChainSightState",
     "DETECTOR_FAMILIES",
+    "DataScope",
+    "EngagementPolicy",
     "EvidenceMode",
     "Fact",
     "FactSource",
@@ -44,6 +53,7 @@ __all__ = [
     "Intent",
     "Lead",
     "Mission",
+    "PocLevel",
     "PoeLevel",
     "ReflectionContext",
     "Scope",

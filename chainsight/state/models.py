@@ -153,11 +153,76 @@ class Scope(BaseModel):
         return [entry for entry in self.entries if not entry.included]
 
 
+class PocLevel(StrEnum):
+    """Niveau autorisé par l'opérateur. À distinguer de PoeLevel, le niveau de preuve atteint."""
+
+    SAFE = "safe"  # s'arrête à l'identification (`id`/`whoami`)
+    PROOF_OF_IMPACT = "proof_of_impact"  # l'impact peut être démontré, sans rien détruire
+
+
+class EngagementPolicy(BaseModel):
+    """Ce que l'opérateur autorise pendant la mission. Immuable, et restrictive par défaut."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    poc_level: PocLevel = PocLevel.SAFE
+    allow_exfiltration: bool = False
+    # Déclarer un collecteur ne l'autorise pas : l'EngagementGate vérifie qu'il est dans le scope.
+    collector_hosts: tuple[str, ...] = ()
+    tester_data_only: bool = True
+    approved_by_operator: bool = False  # sans approbation, le niveau `safe` s'applique
+
+    @field_validator("collector_hosts")
+    @classmethod
+    def _normalize_collectors(cls, hosts: tuple[str, ...]) -> tuple[str, ...]:
+        """Refuse un host invalide, et normalise les autres."""
+        return tuple(normalize_host(host) for host in hosts)
+
+
+class ActionKind(StrEnum):
+    """Nature d'une action envisagée."""
+
+    IDENTIFY = "identify"  # `id`, `whoami`
+    # Confirmation bénigne (canari, guillemet qui déclenche une erreur).
+    # Tout ce qui pourrait altérer une donnée n'est PAS un probe.
+    PROBE = "probe"
+    EXFILTRATION = "exfiltration"
+    DESTRUCTIVE = "destructive"  # DROP, UPDATE/DELETE de masse, pivot
+    OTHER = "other"
+
+
+class DataScope(StrEnum):
+    """Propriétaire des données touchées par une action."""
+
+    TESTER = "tester"
+    THIRD_PARTY = "third_party"
+
+
+class Action(BaseModel):
+    """Description d'une action à soumettre à l'EngagementGate. Elle n'exécute rien."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: ActionKind
+    target_host: str  # aucune contrainte : le gate refuse lui-même un host invalide
+    data_scope: DataScope = DataScope.THIRD_PARTY  # dans le doute, le cas le plus restrictif
+    # URL complète, si elle est connue : le gate contrôle alors aussi schéma, port et chemin.
+    url: str | None = None
+
+    @model_validator(mode="after")
+    def _require_a_consistent_url(self) -> Self:
+        """Refuse une URL qui ne vise pas `target_host` : le gate contrôlerait deux cibles."""
+        if self.url is not None and split_url(self.url).host != normalize_host(self.target_host):
+            raise ValueError("`url` et `target_host` désignent deux hosts différents")
+        return self
+
+
 class Mission(StateModel):
     """Mission de test, limitée à un périmètre autorisé."""
 
     name: NonBlankStr
     scope: Scope
+    policy: EngagementPolicy = Field(default_factory=EngagementPolicy)
 
     @model_validator(mode="after")
     def _require_an_included_entry(self) -> Self:
