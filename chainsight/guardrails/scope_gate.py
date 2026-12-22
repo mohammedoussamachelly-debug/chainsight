@@ -34,6 +34,14 @@ class ScopeGate:
             return False
         return any(all(_covers(entry, reading) for reading in readings) for entry in self._allowed)
 
+    def is_excluded(self, target: str) -> bool:
+        """Indique si une exclusion vise la cible. Une cible illisible compte comme exclue."""
+        try:
+            readings = _possible_readings(target)
+        except ValueError:
+            return True
+        return any(_covers(entry, reading) for entry in self._excluded for reading in readings)
+
 
 def _possible_readings(target: str) -> list[UrlParts]:
     """Renvoie toutes les URL que la cible peut désigner."""

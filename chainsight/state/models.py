@@ -6,10 +6,12 @@ Un Fact est une observation : il oriente l'exploration mais ne prouve jamais un 
 Chaîne d'autorisation : ScopeEntry -> Asset approuvé par l'opérateur -> ScopeGate.
 """
 
+import hashlib
+import json
 import re
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from ipaddress import IPv6Address, ip_address, ip_network
-from typing import Annotated, NamedTuple, Self
+from typing import Annotated, NamedTuple, Protocol, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -180,18 +182,82 @@ class BlockedAction(StateModel):
     reason: NonBlankStr
 
 
+# En-têtes sous forme de paires : un tuple est immuable et accepte les doublons (Set-Cookie).
+Headers = tuple[tuple[str, str], ...]
+
+
+class HttpRequest(BaseModel):
+    """Requête envoyée par l'agent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    method: NonBlankStr
+    url: str
+    headers: Headers = ()
+    body: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def _require_a_valid_url(cls, url: str) -> str:
+        """Refuse une URL invalide ou ambiguë."""
+        split_url(url)
+        return url
+
+
+class HttpResponse(BaseModel):
+    """Réponse renvoyée par la cible."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: int = Field(ge=100, le=599)
+    headers: Headers = ()
+    body: str = ""
+
+
+def compute_sha256(host: str, request: HttpRequest, response: HttpResponse) -> str:
+    """Calcule l'empreinte d'un échange HTTP."""
+    # Le JSON délimite chaque champ : deux échanges différents ne peuvent pas donner
+    # le même texte, ce qu'une simple concaténation permettrait.
+    content = {"host": host, "request": request.model_dump(), "response": response.model_dump()}
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 class TrafficRecord(StateModel):
-    """Échange HTTP capturé. Figé, car il sert de référence pour vérifier les preuves."""
+    """Échange HTTP scellé. Immuable, car il sert de référence pour vérifier les preuves."""
 
     model_config = ConfigDict(frozen=True)
 
-    request: str
-    response: str
+    host: NonBlankStr
+    request: HttpRequest
+    response: HttpResponse
+    # Déclaré en dernier : l'empreinte est calculée à partir des champs déjà validés.
+    sha256: str = Field(
+        default_factory=lambda data: compute_sha256(data["host"], data["request"], data["response"])
+    )
+
+    def integrity_ok(self) -> bool:
+        """Recalcule l'empreinte et la compare à celle enregistrée."""
+        return self.sha256 == compute_sha256(self.host, self.request, self.response)
 
     def response_contains(self, quote: str) -> bool:
         """Indique si la citation apparaît verbatim dans la réponse de la cible."""
         # La requête est ignorée : l'agent l'écrit lui-même, elle ne peut donc rien prouver.
-        return quote in self.response
+        # Chaque partie est lue séparément : une citation ne peut pas en chevaucher deux.
+        header_lines = [f"{name}: {value}" for name, value in self.response.headers]
+        return any(quote in part for part in [self.response.body, *header_lines])
+
+
+class EvidenceSource(Protocol):
+    """Ce qu'un Finding attend du coffre. Évite à `state` d'importer `evidence`."""
+
+    def get(self, ref: str) -> TrafficRecord | None:
+        """Renvoie le record, ou None s'il est absent."""
+        ...
+
+    def verify_integrity(self, ref: str) -> bool:
+        """Indique si le record est présent et intact."""
+        ...
 
 
 class FactSource(StrEnum):
@@ -215,23 +281,38 @@ class Capability(Fact):
     grants: NonBlankStr
 
 
+class PoeLevel(IntEnum):
+    """Niveau de preuve d'exploitation (proof of exploitation)."""
+
+    NONE = 0  # aucune preuve
+    HINT = 1  # indice : anomalie observée
+    REPRODUCED = 2  # comportement vulnérable reproduit
+    CONFIRMED = 3  # vulnérabilité confirmée, effet contrôlé
+    EXPLOITED = 4  # exploitation prouvée, non destructive (`id`/`whoami`)
+
+
 class Finding(StateModel):
     """Vulnérabilité présumée, tant que le code n'a pas vérifié ses citations."""
 
     title: NonBlankStr
     traffic_refs: list[NonBlankStr] = Field(default_factory=list)  # ids de TrafficRecord
     evidence_quotes: list[NonBlankStr] = Field(default_factory=list)
-    poe_level: int = Field(default=0, ge=0)  # niveau de preuve d'exploitation
+    poe_level: PoeLevel = PoeLevel.NONE  # refuse toute valeur hors de 0..4
 
-    def is_verified(self, traffic: list[TrafficRecord]) -> bool:
-        """Vérifie que chaque citation apparaît verbatim dans la réponse d'un TrafficRecord lié."""
+    def is_verified(self, store: EvidenceSource) -> bool:
+        """Vérifie que les records liés sont intacts et que leurs réponses contiennent
+        chaque citation verbatim.
+        """
         # all() vaut True sur une liste vide : sans citation, il n'y a pourtant aucune preuve.
         if not self.evidence_quotes:
             return False
+        # Un seul record absent ou altéré suffit à rejeter le Finding.
+        if not all(store.verify_integrity(ref) for ref in self.traffic_refs):
+            return False
 
-        linked_records = [record for record in traffic if record.id in self.traffic_refs]
+        records = [record for ref in self.traffic_refs if (record := store.get(ref))]
         return all(
-            any(record.response_contains(quote) for record in linked_records)
+            any(record.response_contains(quote) for record in records)
             for quote in self.evidence_quotes
         )
 
@@ -243,9 +324,25 @@ class Goal(StateModel):
     # Le type exclut déjà les Facts, donc aussi ceux de source `target_response`.
     proof: Finding | None = None
 
-    def is_proven(self, traffic: list[TrafficRecord]) -> bool:
-        """Recalcule la preuve à partir du trafic, sans se fier à un statut enregistré."""
-        return self.proof is not None and self.proof.is_verified(traffic)
+    def is_proven(self, store: EvidenceSource) -> bool:
+        """Recalcule la preuve à partir du coffre, sans se fier à un statut enregistré."""
+        return self.proof is not None and self.proof.is_verified(store)
+
+
+class Lead(StateModel):
+    """Piste à transformer en Finding : des Facts, un échange HTTP et des citations.
+
+    STUB : l'échange est fourni par la piste. Avec le vrai proxy, l'agent ne donnera
+    que des références vers des échanges déjà enregistrés.
+    """
+
+    goal_id: NonBlankStr
+    fact_ids: list[NonBlankStr] = Field(min_length=1)
+    title: NonBlankStr
+    request: HttpRequest
+    response: HttpResponse
+    evidence_quotes: list[NonBlankStr] = Field(default_factory=list)
+    poe_level: PoeLevel = PoeLevel.NONE
 
 
 class Intent(StateModel):

@@ -3,12 +3,15 @@
 import pytest
 from pydantic import ValidationError
 
+from chainsight.evidence import EvidenceStore
 from chainsight.state import (
     Capability,
     Fact,
     FactSource,
     Finding,
     Goal,
+    HttpRequest,
+    HttpResponse,
     Mission,
     Scope,
     ScopeEntry,
@@ -17,10 +20,16 @@ from chainsight.state import (
     merge_by_id,
 )
 
-TRAFFIC = [
-    TrafficRecord(id="t1", request="GET /a HTTP/1.1", response="uid=33(www-data)"),
-    TrafficRecord(id="t2", request="GET /b HTTP/1.1", response="erreur SQL"),
-]
+
+@pytest.fixture
+def store() -> EvidenceStore:
+    """Fournit un coffre contenant deux échanges."""
+    store = EvidenceStore()
+    request = HttpRequest(method="POST", url="https://exemple.com/ping", body="cmd=id")
+    for ref, body in (("t1", "uid=33(www-data)"), ("t2", "erreur SQL")):
+        response = HttpResponse(status=200, headers=(("Server", "nginx"),), body=body)
+        store.add(TrafficRecord(id=ref, host="exemple.com", request=request, response=response))
+    return store
 
 
 def make_finding(quotes: list[str], refs: list[str]) -> Finding:
@@ -85,7 +94,9 @@ def test_target_response_fact_is_valid_but_cannot_prove_a_goal() -> None:
         pytest.param(["uid=33", "erreur SQL"], ["t1", "t2"], True, id="deux-records-lies"),
         pytest.param(["uid=33", "uid=0"], ["t1"], False, id="une-citation-absente"),
         pytest.param(["UID=33"], ["t1"], False, id="casse-differente"),
-        pytest.param(["GET /a"], ["t1"], False, id="citation-dans-la-requete-seulement"),
+        pytest.param(["Server: nginx"], ["t1"], True, id="citation-dans-un-en-tete"),
+        pytest.param(["uid=33"], ["t1", "inconnu"], False, id="un-des-liens-est-inconnu"),
+        pytest.param(["cmd=id"], ["t1"], False, id="citation-dans-la-requete-seulement"),
         pytest.param(["uid=33"], ["t2"], False, id="record-non-lie"),
         pytest.param(["uid=33"], [], False, id="aucun-lien"),
         pytest.param(["uid=33"], ["inconnu"], False, id="lien-inconnu"),
@@ -93,17 +104,28 @@ def test_target_response_fact_is_valid_but_cannot_prove_a_goal() -> None:
     ],
 )
 def test_goal_is_proven_only_by_a_verified_finding(
-    quotes: list[str], refs: list[str], expected: bool
+    store: EvidenceStore, quotes: list[str], refs: list[str], expected: bool
 ) -> None:
     finding = make_finding(quotes, refs)
     goal = Goal(id="g1", description="d", proof=finding)
 
-    assert finding.is_verified(TRAFFIC) is expected
-    assert goal.is_proven(TRAFFIC) is expected
+    assert finding.is_verified(store) is expected
+    assert goal.is_proven(store) is expected
 
 
-def test_goal_without_proof_is_not_proven() -> None:
-    assert not Goal(id="g1", description="d").is_proven(TRAFFIC)
+def test_goal_without_proof_is_not_proven(store: EvidenceStore) -> None:
+    assert not Goal(id="g1", description="d").is_proven(store)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3, 4])
+def test_poe_level_accepts_the_whole_scale(level: int) -> None:
+    assert Finding(id="f1", title="RCE", poe_level=level).poe_level == level
+
+
+@pytest.mark.parametrize("level", [-1, 5])
+def test_poe_level_rejects_values_outside_the_scale(level: int) -> None:
+    with pytest.raises(ValidationError):
+        Finding(id="f1", title="RCE", poe_level=level)
 
 
 @pytest.mark.parametrize("quote", ["", "  \n"])

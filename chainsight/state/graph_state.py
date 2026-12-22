@@ -7,13 +7,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from chainsight.state.models import (
     Asset,
     BlockedAction,
+    EvidenceSource,
     Fact,
     Finding,
     Goal,
     Intent,
+    Lead,
     Mission,
     StateModel,
-    TrafficRecord,
 )
 
 
@@ -24,6 +25,16 @@ def merge_by_id[T: StateModel](current: list[T], updates: list[T]) -> list[T]:
     return list(merged.values())
 
 
+def keep_first_pins(current: dict[str, str], updates: dict[str, str]) -> dict[str, str]:
+    """Reducer : ajoute les nouveaux hosts, sans jamais modifier une IP déjà épinglée."""
+    return {**updates, **current}
+
+
+def merge_unique(current: list[str], updates: list[str]) -> list[str]:
+    """Reducer : ajoute les messages en évitant les doublons."""
+    return list(dict.fromkeys([*current, *updates]))
+
+
 class ChainSightState(BaseModel):
     """État complet d'une exécution."""
 
@@ -31,7 +42,7 @@ class ChainSightState(BaseModel):
 
     # Entrées fournies par l'opérateur.
     scope_text: str  # périmètre brut ; sa version importée est dans `mission.scope`
-    target: str  # cible que recon doit explorer
+    target: str  # URL que recon doit explorer
     max_turns: int = Field(default=3, ge=0)  # nombre maximal de passages dans recon
 
     # Produits par les nœuds. Sans reducer, la dernière valeur écrite remplace l'ancienne.
@@ -45,9 +56,13 @@ class ChainSightState(BaseModel):
     facts: Annotated[list[Fact], merge_by_id] = Field(default_factory=list)
     findings: Annotated[list[Finding], merge_by_id] = Field(default_factory=list)
     assets: Annotated[list[Asset], merge_by_id] = Field(default_factory=list)
-    traffic: Annotated[list[TrafficRecord], merge_by_id] = Field(default_factory=list)
+    leads: Annotated[list[Lead], merge_by_id] = Field(default_factory=list)
     blocked_actions: Annotated[list[BlockedAction], merge_by_id] = Field(default_factory=list)
 
-    def has_unproven_goal(self) -> bool:
-        """Indique s'il reste au moins un Goal sans preuve vérifiée."""
-        return any(not goal.is_proven(self.traffic) for goal in self.goals)
+    # Sécurité réseau.
+    dns_pins: Annotated[dict[str, str], keep_first_pins] = Field(default_factory=dict)  # host -> IP
+    warnings: Annotated[list[str], merge_unique] = Field(default_factory=list)
+
+    def has_unproven_goal(self, store: EvidenceSource) -> bool:
+        """Indique s'il reste au moins un Goal sans preuve vérifiée dans le coffre."""
+        return any(not goal.is_proven(store) for goal in self.goals)
