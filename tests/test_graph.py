@@ -3,10 +3,20 @@
 import pytest
 from langgraph.graph.state import CompiledStateGraph
 
-from chainsight.__main__ import main
+from chainsight.__main__ import ECHO_LEAD, REAL_LEAD, XSS_LEAD, main
 from chainsight.evidence import EvidenceStore
 from chainsight.graph import build_graph
-from chainsight.state import ChainSightState, FactSource, HttpRequest, HttpResponse, Lead
+from chainsight.state import (
+    ChainSightState,
+    FactSource,
+    Finding,
+    Goal,
+    HttpRequest,
+    HttpResponse,
+    Lead,
+    PoeLevel,
+    Verdict,
+)
 
 CONFIG = {"configurable": {"thread_id": "test"}}
 INPUT = {"scope_text": "app.example.com", "target": "https://app.example.com"}
@@ -26,6 +36,8 @@ def make_lead(quote: str) -> Lead:
         request=HttpRequest(method="POST", url="https://app.example.com/ping", body="cmd=id"),
         response=HttpResponse(status=200, body="uid=33(www-data)"),
         evidence_quotes=[quote],
+        poe_level=PoeLevel.EXPLOITED,
+        impact="Exécution de commandes",
     )
 
 
@@ -63,7 +75,7 @@ def test_graph_loops_until_budget_is_exhausted(graph: CompiledStateGraph) -> Non
     assert state.dns_pins == {"app.example.com": PUBLIC_IP}
     assert state.warnings == []
     assert [fact.source for fact in state.facts] == [FactSource.TOOL_OUTPUT] * 3
-    assert state.has_unproven_goal(EvidenceStore())
+    assert state.goals[0].proof is None
     assert state.report is not None
     assert "0 prouvé(s) sur 1" in state.report
     assert "budget épuisé" in state.report
@@ -80,12 +92,11 @@ def test_verified_finding_proves_the_goal_and_stops_the_loop() -> None:
     assert state.turn <= state.max_turns
     [goal], [finding] = state.goals, state.findings
     assert goal.proof == finding
-    assert goal.is_proven(store)
+    assert finding.verdict is not None
+    assert finding.verdict.accepted
     assert all(store.verify_integrity(ref) for ref in finding.traffic_refs)
     assert state.report is not None
     assert "preuve obtenue" in state.report
-    # Sans le coffre d'origine, la preuve ne tient plus.
-    assert not goal.is_proven(EvidenceStore())
 
 
 @pytest.mark.parametrize("quote", ["uid=0(root)", "cmd=id"])  # absente, puis dans la requête
@@ -98,6 +109,48 @@ def test_unverified_finding_is_kept_but_proves_nothing(
     assert nodes == ["orchestrator", *ROUND * 3, "planner", "report"]
     assert len(state.findings) == 1  # la piste n'est traitée qu'une fois
     assert state.goals[0].proof is None
+
+
+@pytest.mark.parametrize(
+    ("lead", "accepted"),
+    [
+        pytest.param(REAL_LEAD, True, id="effet-reel"),
+        pytest.param(ECHO_LEAD, False, id="echo-pur"),
+        pytest.param(XSS_LEAD, True, id="xss-reflechi"),
+    ],
+)
+def test_only_findings_accepted_by_the_judge_prove_the_goal(
+    graph: CompiledStateGraph, lead: Lead, accepted: bool
+) -> None:
+    visited_nodes(graph, {**INPUT, "leads": [lead]})
+    state = saved_state(graph)
+    [finding] = state.findings  # conservé même s'il est rejeté
+
+    assert finding.verdict is not None
+    assert finding.verdict.accepted is accepted
+    assert (state.goals[0].proof is not None) is accepted
+    assert (state.turn <= state.max_turns) is accepted  # preuve, ou budget épuisé
+    assert state.report is not None
+    assert ("rejeté par le Judge" in state.report) is not accepted
+    if not accepted:
+        # L'écho est la seule raison du rejet.
+        failed = [axis.name for axis in finding.verdict.axes if not axis.passed]
+        assert failed == ["effect_not_mere_echo"]
+
+
+def test_a_forged_verdict_does_not_stop_the_loop(graph: CompiledStateGraph) -> None:
+    # Un Finding sans preuve, avec un verdict « accepté » écrit à la main.
+    verdict = Verdict(accepted=True, axes=[], reason="faux")
+    proof = Finding(id="f1", title="Faux", verdict=verdict)
+    goal = Goal(id="goal-1", description="d", proof=proof)
+    values = {**INPUT, "goals": [goal], "findings": [proof]}
+    graph.update_state(CONFIG, values, as_node="orchestrator")
+
+    assert visited_nodes(graph, None) == [*ROUND * 3, "planner", "report"]
+    report = saved_state(graph).report
+    assert report is not None
+    assert "0 prouvé(s) sur 1" in report
+    assert "Faux : rejeté par le Judge" in report
 
 
 def test_lead_is_not_processed_when_recon_is_blocked(graph: CompiledStateGraph) -> None:
@@ -169,10 +222,12 @@ def test_main_prints_the_final_state(capsys: pytest.CaptureFixture[str]) -> None
     output = capsys.readouterr().out
     assert "=== Rapport ===" in output
     assert "fact-recon-3" in output
-    # Les deux fins possibles sont montrées.
+    # Les deux fins possibles et les deux verdicts sont montrés.
     assert "budget épuisé" in output
     assert "preuve obtenue" in output
     assert "[vérifié] Injection de commande" in output
+    assert "[KO] effect_not_mere_echo : simple écho du payload" in output
+    assert "[OK] effect_not_mere_echo : réflexion active (html)" in output
     # L'élargissement dû au port ignoré doit être visible par l'opérateur.
     assert "port 443 ignoré → périmètre élargi à tous les ports" in output
     assert "[AUTORISÉ] https://app.example.com/login" in output

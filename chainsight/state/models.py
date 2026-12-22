@@ -291,6 +291,45 @@ class PoeLevel(IntEnum):
     EXPLOITED = 4  # exploitation prouvée, non destructive (`id`/`whoami`)
 
 
+class VulnClass(StrEnum):
+    """Classe de vulnérabilité."""
+
+    SQLI = "sqli"
+    REFLECTED_XSS = "reflected_xss"
+    IDOR = "idor"
+    SSRF = "ssrf"
+    RCE = "rce"
+    OTHER = "other"
+
+
+class ReflectionContext(StrEnum):
+    """Endroit de la page où le payload est réfléchi."""
+
+    HTML = "html"  # entre deux balises
+    JS = "js"  # dans une chaîne JavaScript
+    ATTRIBUTE = "attribute"  # dans un attribut HTML entre guillemets
+
+
+class AxisResult(BaseModel):
+    """Résultat d'une des vérifications du Judge."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: NonBlankStr
+    passed: bool
+    reason: NonBlankStr
+
+
+class Verdict(BaseModel):
+    """Décision du Judge, avec le détail de chaque axe."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    accepted: bool
+    axes: list[AxisResult]
+    reason: NonBlankStr
+
+
 class Finding(StateModel):
     """Vulnérabilité présumée, tant que le code n'a pas vérifié ses citations."""
 
@@ -298,6 +337,11 @@ class Finding(StateModel):
     traffic_refs: list[NonBlankStr] = Field(default_factory=list)  # ids de TrafficRecord
     evidence_quotes: list[NonBlankStr] = Field(default_factory=list)
     poe_level: PoeLevel = PoeLevel.NONE  # refuse toute valeur hors de 0..4
+    vuln_class: VulnClass = VulnClass.OTHER
+    impact: str = ""  # conséquence concrète ; le Judge refuse un impact vide
+    reflection_context: ReflectionContext | None = None  # seulement pour une réflexion
+    # Trace de la dernière décision du Judge. Informatif : le Judge réévalue toujours.
+    verdict: Verdict | None = None
 
     def is_verified(self, store: EvidenceSource) -> bool:
         """Vérifie que les records liés sont intacts et que leurs réponses contiennent
@@ -318,15 +362,12 @@ class Finding(StateModel):
 
 
 class Goal(StateModel):
-    """Objectif de la mission. Seul un Finding vérifié peut le prouver."""
+    """Objectif de la mission. Seul un Finding accepté par le Judge peut le prouver."""
 
     description: NonBlankStr
     # Le type exclut déjà les Facts, donc aussi ceux de source `target_response`.
+    # Pour savoir si la preuve est valable, il faut appeler `Judge.is_goal_proven`.
     proof: Finding | None = None
-
-    def is_proven(self, store: EvidenceSource) -> bool:
-        """Recalcule la preuve à partir du coffre, sans se fier à un statut enregistré."""
-        return self.proof is not None and self.proof.is_verified(store)
 
 
 class Lead(StateModel):
@@ -343,6 +384,9 @@ class Lead(StateModel):
     response: HttpResponse
     evidence_quotes: list[NonBlankStr] = Field(default_factory=list)
     poe_level: PoeLevel = PoeLevel.NONE
+    vuln_class: VulnClass = VulnClass.OTHER
+    impact: str = ""
+    reflection_context: ReflectionContext | None = None
 
 
 class Intent(StateModel):

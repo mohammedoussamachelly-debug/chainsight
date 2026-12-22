@@ -3,6 +3,7 @@
 from chainsight.state.graph_state import ChainSightState, merge_by_id
 from chainsight.state.models import (
     Asset,
+    AxisResult,
     BlockedAction,
     Capability,
     Fact,
@@ -15,14 +16,18 @@ from chainsight.state.models import (
     Lead,
     Mission,
     PoeLevel,
+    ReflectionContext,
     Scope,
     ScopeEntry,
     ScopeKind,
     TrafficRecord,
+    Verdict,
+    VulnClass,
 )
 
 __all__ = [
     "Asset",
+    "AxisResult",
     "BlockedAction",
     "Capability",
     "ChainSightState",
@@ -36,9 +41,12 @@ __all__ = [
     "Lead",
     "Mission",
     "PoeLevel",
+    "ReflectionContext",
     "Scope",
     "ScopeEntry",
     "ScopeKind",
     "TrafficRecord",
+    "Verdict",
+    "VulnClass",
     "merge_by_id",
 ]

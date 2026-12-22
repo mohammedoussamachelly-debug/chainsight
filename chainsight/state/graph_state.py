@@ -7,7 +7,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from chainsight.state.models import (
     Asset,
     BlockedAction,
-    EvidenceSource,
     Fact,
     Finding,
     Goal,
@@ -62,7 +61,3 @@ class ChainSightState(BaseModel):
     # Sécurité réseau.
     dns_pins: Annotated[dict[str, str], keep_first_pins] = Field(default_factory=dict)  # host -> IP
     warnings: Annotated[list[str], merge_unique] = Field(default_factory=list)
-
-    def has_unproven_goal(self, store: EvidenceSource) -> bool:
-        """Indique s'il reste au moins un Goal sans preuve vérifiée dans le coffre."""
-        return any(not goal.is_proven(store) for goal in self.goals)

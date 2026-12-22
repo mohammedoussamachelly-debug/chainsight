@@ -10,6 +10,8 @@ from chainsight.state import (
     Lead,
     Mission,
     PoeLevel,
+    ReflectionContext,
+    VulnClass,
 )
 
 # Domaines réservés à la documentation (RFC 2606). Le squelette ne les contacte jamais.
@@ -46,9 +48,9 @@ DEMO_CONNECTIONS = [
     ("127.0.0.1", 3000),
 ]
 
-# Piste factice : l'échange HTTP est inventé, aucune requête n'est envoyée.
-DEMO_LEAD = Lead(
-    id="lead-1",
+# Pistes factices : les échanges HTTP sont inventés, aucune requête n'est envoyée.
+REAL_LEAD = Lead(
+    id="lead-rce",
     goal_id="goal-1",
     fact_ids=["fact-recon-1"],
     title="Injection de commande dans /ping",
@@ -56,7 +58,45 @@ DEMO_LEAD = Lead(
     response=HttpResponse(status=200, body="uid=33(www-data) gid=33(www-data)"),
     evidence_quotes=["uid=33(www-data)"],
     poe_level=PoeLevel.EXPLOITED,
+    vuln_class=VulnClass.RCE,
+    impact="Exécution de commandes avec les droits du serveur web",
 )
+# Le serveur affiche `;id` sans l'exécuter.
+ECHO_LEAD = Lead(
+    id="lead-echo",
+    goal_id="goal-1",
+    fact_ids=["fact-recon-1"],
+    title="Fausse injection de commande dans /search",
+    request=HttpRequest(method="GET", url="https://app.example.com/search?q=%3Bid"),
+    response=HttpResponse(status=200, body="<p>Résultats pour : ;id</p>"),
+    evidence_quotes=[";id"],
+    poe_level=PoeLevel.EXPLOITED,
+    vuln_class=VulnClass.RCE,
+    impact="Exécution de commandes",
+)
+# Ici l'écho est la vulnérabilité : la balise est renvoyée sans être échappée.
+XSS_LEAD = Lead(
+    id="lead-xss",
+    goal_id="goal-1",
+    fact_ids=["fact-recon-1"],
+    title="XSS réfléchi dans /search",
+    request=HttpRequest(
+        method="GET", url="https://app.example.com/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
+    ),
+    response=HttpResponse(status=200, body="<p>Résultats pour : <script>alert(1)</script></p>"),
+    evidence_quotes=["<script>alert(1)</script>"],
+    poe_level=PoeLevel.CONFIRMED,
+    vuln_class=VulnClass.REFLECTED_XSS,
+    impact="Exécution de JavaScript dans le navigateur de la victime",
+    reflection_context=ReflectionContext.HTML,
+)
+
+# Scénarios présentés après l'exécution sans piste.
+DEMO_SCENARIOS = [
+    ("effet réel, accepté par le Judge", REAL_LEAD),
+    ("écho pur, rejeté par le Judge", ECHO_LEAD),
+    ("XSS réfléchi, accepté par le Judge", XSS_LEAD),
+]
 
 
 def demo_resolver(host: str) -> list[str]:
@@ -120,6 +160,10 @@ def print_evidence(state: ChainSightState, store: EvidenceStore) -> None:
             record = store.get(ref)
             sha256 = record.sha256 if record else "-"
             print(f"    {ref} : sceau {seal}, SHA-256 {sha256}")
+        if finding.verdict:
+            print(f"    verdict : {'ACCEPTÉ' if finding.verdict.accepted else 'REJETÉ'}")
+            for axis in finding.verdict.axes:
+                print(f"      [{'OK' if axis.passed else 'KO'}] {axis.name} : {axis.reason}")
 
 
 def run_mission(store: EvidenceStore, leads: list[Lead]) -> ChainSightState:
@@ -134,7 +178,7 @@ def run_mission(store: EvidenceStore, leads: list[Lead]) -> ChainSightState:
 
 
 def main() -> None:
-    """Montre les deux fins possibles : par le budget, puis par la preuve."""
+    """Montre une exécution sans piste, puis les trois scénarios du Judge."""
     print("########## Run 1 : aucune piste, arrêt par le budget ##########\n")
     state = run_mission(EvidenceStore(), leads=[])
     if state.mission:
@@ -143,11 +187,12 @@ def main() -> None:
         print_egress(state.mission, state, lab_allowlist=["127.0.0.1"])
     print_state(state)
 
-    print("\n########## Run 2 : une piste vérifiée, arrêt par la preuve ##########")
-    store = EvidenceStore()
-    state = run_mission(store, leads=[DEMO_LEAD])
-    print_evidence(state, store)
-    print_state(state)
+    for number, (description, lead) in enumerate(DEMO_SCENARIOS, start=2):
+        print(f"\n########## Run {number} : {description} ##########")
+        store = EvidenceStore()
+        state = run_mission(store, leads=[lead])
+        print_evidence(state, store)
+        print(f"\n=== Rapport ===\n{state.report}")
 
 
 if __name__ == "__main__":

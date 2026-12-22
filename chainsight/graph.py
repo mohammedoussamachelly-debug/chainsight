@@ -17,7 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from chainsight.evidence import EvidenceStore, RecordingProxy
-from chainsight.guardrails import EgressProxy, Resolver, ScopeGate, ScopeImporter
+from chainsight.guardrails import EgressProxy, Judge, Resolver, ScopeGate, ScopeImporter
 from chainsight.state import (
     Asset,
     BlockedAction,
@@ -34,6 +34,12 @@ from chainsight.state.models import split_url
 
 # Mise à jour partielle de l'état, renvoyée par un nœud.
 StateUpdate = dict[str, Any]
+
+
+def build_scope_gate(state: ChainSightState) -> ScopeGate:
+    """Crée le ScopeGate de la mission. Sans mission, le scope vide refuse tout."""
+    scope = state.mission.scope if state.mission else Scope()
+    return ScopeGate(scope, state.assets)
 
 
 class Orchestrator:
@@ -63,8 +69,9 @@ class Planner:
     """Compte les tours et choisit la prochaine étape."""
 
     def __init__(self, store: EvidenceStore) -> None:
-        """Reçoit le coffre, nécessaire pour savoir si un Goal est prouvé."""
+        """Reçoit le coffre, dont le Judge a besoin pour évaluer les preuves."""
         self._store = store
+        self._judge = Judge()
 
     def plan(self, state: ChainSightState) -> StateUpdate:
         """Démarre un nouveau tour."""
@@ -74,7 +81,12 @@ class Planner:
         """Continue l'exploration s'il reste un Goal à prouver et du budget."""
         # `turn` vient d'être incrémenté : le tour n°max_turns est donc encore permis.
         has_budget = state.turn <= state.max_turns
-        if state.has_unproven_goal(self._store) and has_budget:
+        scope_gate = build_scope_gate(state)
+        # Le Judge réévalue chaque preuve : un verdict enregistré ne suffit pas.
+        has_unproven_goal = any(
+            not self._judge.is_goal_proven(goal, self._store, scope_gate) for goal in state.goals
+        )
+        if has_unproven_goal and has_budget:
             return "recon"
         return "report"
 
@@ -89,9 +101,8 @@ class ReconWorker:
 
     def explore(self, state: ChainSightState) -> StateUpdate:
         """Renvoie un Fact factice, ou un blocage si la cible est refusée."""
-        # Le contrôle a lieu avant toute action. Sans mission, le scope vide refuse tout.
-        scope = state.mission.scope if state.mission else Scope()
-        scope_gate = ScopeGate(scope, state.assets)
+        # Le contrôle a lieu avant toute action.
+        scope_gate = build_scope_gate(state)
         proxy = EgressProxy(scope_gate, self._resolver, state.dns_pins, self._lab_allowlist)
         decision = proxy.check_url(state.target)
 
@@ -122,9 +133,11 @@ class EvidenceWorker:
         """Reçoit le coffre et prépare l'enregistrement des échanges."""
         self._store = store
         self._recorder = RecordingProxy(store)
+        self._judge = Judge()
 
     def collect(self, state: ChainSightState) -> StateUpdate:
-        """Crée un Finding par nouvelle piste, et l'attache à son Goal s'il est vérifié."""
+        """Crée un Finding par nouvelle piste, et l'attache à son Goal si le Judge l'accepte."""
+        scope_gate = build_scope_gate(state)
         known_facts = {fact.id for fact in state.facts}
         known_findings = {finding.id for finding in state.findings}
         goals = {goal.id: goal for goal in state.goals}
@@ -138,11 +151,15 @@ class EvidenceWorker:
                 continue
 
             finding = self._build_finding(finding_id, lead)
+            verdict = self._judge.evaluate(finding, self._store, scope_gate)
+            finding = finding.model_copy(update={"verdict": verdict})
             findings.append(finding)
 
-            # Un Finding non vérifié est conservé, mais ne devient jamais une preuve.
+            # Un Finding rejeté est conservé avec ses raisons, mais ne prouve rien.
             goal = goals.get(lead.goal_id)
-            if goal and not goal.is_proven(self._store) and finding.is_verified(self._store):
+            if not goal or not verdict.accepted:
+                continue
+            if not self._judge.is_goal_proven(goal, self._store, scope_gate):
                 goals[goal.id] = goal.model_copy(update={"proof": finding})
 
         return {"findings": findings, "goals": list(goals.values())}
@@ -157,6 +174,9 @@ class EvidenceWorker:
             traffic_refs=[record.id],
             evidence_quotes=lead.evidence_quotes,
             poe_level=lead.poe_level,
+            vuln_class=lead.vuln_class,
+            impact=lead.impact,
+            reflection_context=lead.reflection_context,
         )
 
 
@@ -164,14 +184,23 @@ class Reporter:
     """Rédige le rapport final."""
 
     def __init__(self, store: EvidenceStore) -> None:
-        """Reçoit le coffre, nécessaire pour compter les Goals prouvés."""
+        """Reçoit le coffre, dont le Judge a besoin pour évaluer les preuves."""
         self._store = store
+        self._judge = Judge()
 
     def write_report(self, state: ChainSightState) -> StateUpdate:
         """Résume l'état final sous forme de texte."""
         mission_name = state.mission.name if state.mission else "aucune"
-        proven_count = sum(goal.is_proven(self._store) for goal in state.goals)
-        stop_reason = "budget épuisé" if state.has_unproven_goal(self._store) else "preuve obtenue"
+        scope_gate = build_scope_gate(state)
+        proven_count = sum(
+            self._judge.is_goal_proven(goal, self._store, scope_gate) for goal in state.goals
+        )
+        # Les verdicts sont recalculés, comme pour les Goals.
+        verdict_lines = [
+            f"- {finding.title} : {self._judge.evaluate(finding, self._store, scope_gate).reason}"
+            for finding in state.findings
+        ]
+        stop_reason = "preuve obtenue" if proven_count == len(state.goals) else "budget épuisé"
         lines = [
             f"Mission  : {mission_name}",
             f"Cible    : {state.target}",
@@ -181,6 +210,7 @@ class Reporter:
             f"Findings : {len(state.findings)}",
             f"Blocages : {len(state.blocked_actions)}",
         ]
+        lines += verdict_lines
         lines += [f"/!\\ {warning}" for warning in state.warnings]
         return {"report": "\n".join(lines)}
 

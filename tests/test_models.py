@@ -103,18 +103,10 @@ def test_target_response_fact_is_valid_but_cannot_prove_a_goal() -> None:
         pytest.param([], ["t1"], False, id="aucune-citation"),
     ],
 )
-def test_goal_is_proven_only_by_a_verified_finding(
+def test_finding_is_verified_only_by_quotes_from_linked_responses(
     store: EvidenceStore, quotes: list[str], refs: list[str], expected: bool
 ) -> None:
-    finding = make_finding(quotes, refs)
-    goal = Goal(id="g1", description="d", proof=finding)
-
-    assert finding.is_verified(store) is expected
-    assert goal.is_proven(store) is expected
-
-
-def test_goal_without_proof_is_not_proven(store: EvidenceStore) -> None:
-    assert not Goal(id="g1", description="d").is_proven(store)
+    assert make_finding(quotes, refs).is_verified(store) is expected
 
 
 @pytest.mark.parametrize("level", [0, 1, 2, 3, 4])
