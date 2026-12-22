@@ -3,7 +3,7 @@
     START -> orchestrator -> planner -> report -> END
                               ^   |
                               |   v
-                       evidence <- recon
+            evidence <- hunting <- recon
 
 Chaque nœud est une méthode d'un objet. Elle lit l'état et renvoie seulement
 les champs à modifier. Tous les nœuds sont des stubs : ni réseau, ni outil réel.
@@ -16,7 +16,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from chainsight.evidence import EvidenceStore, RecordingProxy
+from chainsight.detectors import DetectionContext, DetectorRegistry, default_registry
+from chainsight.evidence import EvidenceStore
 from chainsight.guardrails import EgressProxy, Judge, Resolver, ScopeGate, ScopeImporter
 from chainsight.state import (
     Asset,
@@ -30,7 +31,6 @@ from chainsight.state import (
     Mission,
     Scope,
 )
-from chainsight.state.models import split_url
 
 # Mise à jour partielle de l'état, renvoyée par un nœud.
 StateUpdate = dict[str, Any]
@@ -126,13 +126,44 @@ class ReconWorker:
         return {**update, "facts": [fact], "warnings": warnings}
 
 
+class HuntingWorker:
+    """Fait analyser par les détecteurs enfichables les échanges déjà capturés."""
+
+    def __init__(self, store: EvidenceStore, registry: DetectorRegistry | None = None) -> None:
+        """Reçoit le coffre (pour lire les échanges) et le registre de détecteurs."""
+        self._store = store
+        self._registry = registry or default_registry()
+
+    def hunt(self, state: ChainSightState) -> StateUpdate:
+        """Construit un contexte par Asset approuvé, puis agrège les pistes trouvées."""
+        if not state.goals:
+            return {}
+        goal_id = state.goals[0].id
+        records = [record for ref in state.traffic_refs if (record := self._store.get(ref))]
+        facts = tuple(state.facts)
+
+        leads: list[Lead] = []
+        for asset in state.assets:
+            if not asset.approved_by_operator or asset.scope_entry is None:
+                continue
+            # Un ScopeGate limité à cet Asset : le détecteur ne voit que SON trafic in-scope.
+            asset_gate = ScopeGate(Scope(entries=[asset.scope_entry]), [asset])
+            asset_traffic = tuple(r for r in records if asset_gate.is_allowed(r.request.url))
+            if not asset_traffic:
+                continue
+            context = DetectionContext(
+                asset=asset, goal_id=goal_id, facts=facts, traffic=asset_traffic
+            )
+            leads.extend(self._registry.dispatch(context))
+        return {"leads": leads}
+
+
 class EvidenceWorker:
     """Transforme les pistes en Findings appuyés sur le coffre (stub)."""
 
     def __init__(self, store: EvidenceStore) -> None:
         """Reçoit le coffre et prépare l'enregistrement des échanges."""
         self._store = store
-        self._recorder = RecordingProxy(store)
         self._judge = Judge()
 
     def collect(self, state: ChainSightState) -> StateUpdate:
@@ -157,26 +188,28 @@ class EvidenceWorker:
 
             # Un Finding rejeté est conservé avec ses raisons, mais ne prouve rien.
             goal = goals.get(lead.goal_id)
-            if not goal or not verdict.accepted:
+            if goal is None or goal.proof is not None or not verdict.accepted:
                 continue
-            if not self._judge.is_goal_proven(goal, self._store, scope_gate):
-                goals[goal.id] = goal.model_copy(update={"proof": finding})
+            # On n'attache le Finding que s'il prouve VRAIMENT le Goal (exploitation
+            # confirmée + accepté) : un simple indice est gardé sans devenir une preuve.
+            candidate = goal.model_copy(update={"proof": finding})
+            if self._judge.is_goal_proven(candidate, self._store, scope_gate):
+                goals[goal.id] = candidate
 
         return {"findings": findings, "goals": list(goals.values())}
 
     def _build_finding(self, finding_id: str, lead: Lead) -> Finding:
-        """Enregistre l'échange de la piste, puis crée le Finding qui y fait référence."""
-        host = split_url(lead.request.url).host
-        record = self._recorder.record(lead.request, lead.response, host)
+        """Crée le Finding qui référence les échanges déjà capturés de la piste."""
         return Finding(
             id=finding_id,
             title=lead.title,
-            traffic_refs=[record.id],
+            traffic_refs=lead.traffic_refs,
             evidence_quotes=lead.evidence_quotes,
             poe_level=lead.poe_level,
             vuln_class=lead.vuln_class,
             impact=lead.impact,
             reflection_context=lead.reflection_context,
+            evidence_mode=lead.evidence_mode,
         )
 
 
@@ -232,13 +265,15 @@ def build_graph(
     graph.add_node("orchestrator", Orchestrator().start_mission)
     graph.add_node("planner", planner.plan)
     graph.add_node("recon", ReconWorker(resolver, lab_allowlist).explore)
+    graph.add_node("hunting", HuntingWorker(store).hunt)
     graph.add_node("evidence", EvidenceWorker(store).collect)
     graph.add_node("report", Reporter(store).write_report)
 
     graph.add_edge(START, "orchestrator")
     graph.add_edge("orchestrator", "planner")
     graph.add_conditional_edges("planner", planner.route)
-    graph.add_edge("recon", "evidence")
+    graph.add_edge("recon", "hunting")
+    graph.add_edge("hunting", "evidence")
     graph.add_edge("evidence", "planner")
     graph.add_edge("report", END)
 

@@ -285,10 +285,10 @@ class PoeLevel(IntEnum):
     """Niveau de preuve d'exploitation (proof of exploitation)."""
 
     NONE = 0  # aucune preuve
-    HINT = 1  # indice : anomalie observée
-    REPRODUCED = 2  # comportement vulnérable reproduit
-    CONFIRMED = 3  # vulnérabilité confirmée, effet contrôlé
-    EXPLOITED = 4  # exploitation prouvée, non destructive (`id`/`whoami`)
+    HINT = 1  # indice : anomalie observée, non confirmée
+    PROBABLE = 2  # vulnérabilité probable, pas encore exploitée
+    CONFIRMED = 3  # exploitation confirmée, effet contrôlé reproduit
+    DEMONSTRATED = 4  # impact démontré (p. ex. `id`/`whoami`), non destructif
 
 
 class VulnClass(StrEnum):
@@ -308,6 +308,19 @@ class ReflectionContext(StrEnum):
     HTML = "html"  # entre deux balises
     JS = "js"  # dans une chaîne JavaScript
     ATTRIBUTE = "attribute"  # dans un attribut HTML entre guillemets
+
+
+class EvidenceMode(StrEnum):
+    """Façon dont le code vérifie une preuve.
+
+    STUB : seul `verbatim` est implémenté. Les deux autres sont déclarés dès maintenant
+    pour les détecteurs à venir (injection aveugle, temporisée), afin d'éviter une
+    migration du modèle plus tard.
+    """
+
+    VERBATIM = "verbatim"  # la citation apparaît mot pour mot dans la réponse
+    DIFFERENTIAL = "differential"  # deux réponses diffèrent (vrai/faux) — non implémenté
+    TIMING = "timing"  # la latence trahit la condition — non implémenté
 
 
 class AxisResult(BaseModel):
@@ -340,6 +353,7 @@ class Finding(StateModel):
     vuln_class: VulnClass = VulnClass.OTHER
     impact: str = ""  # conséquence concrète ; le Judge refuse un impact vide
     reflection_context: ReflectionContext | None = None  # seulement pour une réflexion
+    evidence_mode: EvidenceMode = EvidenceMode.VERBATIM  # seul `verbatim` est vérifié
     # Trace de la dernière décision du Judge. Informatif : le Judge réévalue toujours.
     verdict: Verdict | None = None
 
@@ -347,6 +361,10 @@ class Finding(StateModel):
         """Vérifie que les records liés sont intacts et que leurs réponses contiennent
         chaque citation verbatim.
         """
+        # TODO: modes differential/timing non implémentés (tâche active ultérieure) ;
+        # en attendant, ils ne peuvent rien prouver.
+        if self.evidence_mode is not EvidenceMode.VERBATIM:
+            return False
         # all() vaut True sur une liste vide : sans citation, il n'y a pourtant aucune preuve.
         if not self.evidence_quotes:
             return False
@@ -371,22 +389,23 @@ class Goal(StateModel):
 
 
 class Lead(StateModel):
-    """Piste à transformer en Finding : des Facts, un échange HTTP et des citations.
+    """Piste à transformer en Finding : des Facts, des échanges déjà capturés, des citations.
 
-    STUB : l'échange est fourni par la piste. Avec le vrai proxy, l'agent ne donnera
-    que des références vers des échanges déjà enregistrés.
+    Les détecteurs lisent des échanges présents dans le coffre et ne font que les
+    référencer : aucun échange n'est rejoué ni ré-enregistré ici.
     """
 
     goal_id: NonBlankStr
-    fact_ids: list[NonBlankStr] = Field(min_length=1)
+    fact_ids: list[NonBlankStr] = Field(min_length=1)  # Facts qui motivent la piste
     title: NonBlankStr
-    request: HttpRequest
-    response: HttpResponse
+    # Références vers des échanges DÉJÀ enregistrés dans le coffre (lecture seule).
+    traffic_refs: list[NonBlankStr] = Field(min_length=1)
     evidence_quotes: list[NonBlankStr] = Field(default_factory=list)
     poe_level: PoeLevel = PoeLevel.NONE
     vuln_class: VulnClass = VulnClass.OTHER
     impact: str = ""
     reflection_context: ReflectionContext | None = None
+    evidence_mode: EvidenceMode = EvidenceMode.VERBATIM
 
 
 class Intent(StateModel):

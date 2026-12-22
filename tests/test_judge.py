@@ -50,7 +50,7 @@ def make_finding(refs: list[str], **changes: Any) -> Finding:  # noqa: ANN401
         "title": "RCE",
         "traffic_refs": refs,
         "evidence_quotes": ["uid=33(www-data)"],
-        "poe_level": PoeLevel.EXPLOITED,
+        "poe_level": PoeLevel.DEMONSTRATED,
         "vuln_class": VulnClass.RCE,
         "impact": "Exécution de commandes",
     }

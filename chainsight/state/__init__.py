@@ -6,6 +6,7 @@ from chainsight.state.models import (
     AxisResult,
     BlockedAction,
     Capability,
+    EvidenceMode,
     Fact,
     FactSource,
     Finding,
@@ -24,6 +25,7 @@ from chainsight.state.models import (
     Verdict,
     VulnClass,
 )
+from chainsight.state.taxonomy import DETECTOR_FAMILIES, VULN_CLASS_BY_SLUG
 
 __all__ = [
     "Asset",
@@ -31,6 +33,8 @@ __all__ = [
     "BlockedAction",
     "Capability",
     "ChainSightState",
+    "DETECTOR_FAMILIES",
+    "EvidenceMode",
     "Fact",
     "FactSource",
     "Finding",
@@ -48,5 +52,6 @@ __all__ = [
     "TrafficRecord",
     "Verdict",
     "VulnClass",
+    "VULN_CLASS_BY_SLUG",
     "merge_by_id",
 ]

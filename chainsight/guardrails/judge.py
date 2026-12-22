@@ -55,8 +55,14 @@ class Judge:
         return Verdict(accepted=not failures, axes=axes, reason=reason)
 
     def is_goal_proven(self, goal: Goal, store: EvidenceSource, scope_gate: ScopeGate) -> bool:
-        """Réévalue la preuve du Goal. `Finding.verdict` est ignoré : il n'est qu'informatif."""
-        return goal.proof is not None and self.evaluate(goal.proof, store, scope_gate).accepted
+        """Réévalue la preuve du Goal. `Finding.verdict` est ignoré : il n'est qu'informatif.
+
+        Un Goal n'est prouvé que par une exploitation confirmée (poe_level >= 3) : un
+        simple indice (niveau 1) peut être accepté comme Finding, mais ne prouve rien.
+        """
+        if goal.proof is None or goal.proof.poe_level < PoeLevel.CONFIRMED:
+            return False
+        return self.evaluate(goal.proof, store, scope_gate).accepted
 
     def _check_evidence_sealed(self, finding: Finding, store: EvidenceSource) -> AxisResult:
         """Axe a : citations présentes dans des réponses dont le sceau est intact."""

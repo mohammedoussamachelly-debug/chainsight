@@ -43,6 +43,8 @@ class ChainSightState(BaseModel):
     scope_text: str  # périmètre brut ; sa version importée est dans `mission.scope`
     target: str  # URL que recon doit explorer
     max_turns: int = Field(default=3, ge=0)  # nombre maximal de passages dans recon
+    # Échanges déjà capturés (ids de TrafficRecord du coffre) que hunting fait analyser.
+    traffic_refs: list[str] = Field(default_factory=list)
 
     # Produits par les nœuds. Sans reducer, la dernière valeur écrite remplace l'ancienne.
     mission: Mission | None = None
